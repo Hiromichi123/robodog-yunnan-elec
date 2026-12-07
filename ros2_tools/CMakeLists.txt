@@ -77,6 +77,11 @@ target_include_directories(local_obstacle_node PRIVATE include $ENV{CONDA_PREFIX
 target_link_libraries(local_obstacle_node ${cpp_typesupport_target})
 ament_target_dependencies(local_obstacle_node
   rclcpp std_msgs nav_msgs sensor_msgs geometry_msgs tf2 tf2_ros tf2_geometry_msgs)
+add_executable(jt16_navigation_preview src/jt16_navigation_preview.cpp)
+target_include_directories(jt16_navigation_preview PRIVATE ../core_2026/src)
+target_link_libraries(jt16_navigation_preview ${cpp_typesupport_target})
+ament_target_dependencies(jt16_navigation_preview rclcpp std_msgs nav_msgs geometry_msgs)
+
 add_executable(local_safety_evidence_selftest test/local_safety_evidence_selftest.cpp)
 target_include_directories(local_safety_evidence_selftest PRIVATE include)
 add_executable(bounded_pose_buffer_selftest test/bounded_pose_buffer_selftest.cpp)
@@ -90,7 +95,7 @@ if(BUILD_TESTING)
   ament_lint_auto_find_test_dependencies()
 endif()
 
-install(TARGETS lidar_data_node local_obstacle_node DESTINATION lib/${PROJECT_NAME})
+install(TARGETS lidar_data_node local_obstacle_node jt16_navigation_preview DESTINATION lib/${PROJECT_NAME})
 install(TARGETS lidar_to_px4_bridge DESTINATION lib/${PROJECT_NAME})
 # 注：上游此处重复 install 了一次 lidar_to_px4_bridge，已去掉（无功能影响）
 if(TARGET ground_camera_node)

@@ -50,6 +50,8 @@ public:
     LocalObstacleNode() : Node("local_obstacle_node"), tf_(get_clock()), listener_(tf_) {
         rcl_interfaces::msg::ParameterDescriptor fixed;
         fixed.read_only=true;
+        cloud_frame_=declare_parameter<std::string>("cloud_frame","body",fixed);
+        base_frame_=declare_parameter<std::string>("base_frame","base_link",fixed);
         config_revision_=declare_parameter<std::string>("config_revision","lidar-only-explicit-v2",fixed);
         if (config_revision_.empty() || config_revision_.size()>128)
             throw std::invalid_argument("invalid config_revision");
@@ -170,14 +172,15 @@ private:
             sensor_.error="cloud_clock_domain_or_age_invalid"; return false;
         }
         if (s<=sensor_.stamp) return false;  // duplicates never refresh evidence
-        const std::string expected="body";
-        if (m.header.frame_id!=expected) { sensor_.error="unexpected_cloud_frame"; return false; }
+        if (m.header.frame_id!=cloud_frame_) { sensor_.error="unexpected_cloud_frame"; return false; }
         tf2::Transform world_body;
         if (!pose_at(s,world_body)) { sensor_.error="no_bounded_pose_interpolation"; return false; }
         tf2::Transform body_sensor,base_body;
         try {
             body_sensor.setIdentity();
-            tf2::fromMsg(tf_.lookupTransform("base_link","body",tf2::TimePointZero).transform,base_body);
+            if (cloud_frame_!="body")
+                tf2::fromMsg(tf_.lookupTransform("body",cloud_frame_,tf2::TimePointZero).transform,body_sensor);
+            tf2::fromMsg(tf_.lookupTransform(base_frame_,"body",tf2::TimePointZero).transform,base_body);
         } catch (const tf2::TransformException&) {
             sensor_.error="missing_verified_static_tf"; return false;
         }
@@ -292,7 +295,7 @@ private:
     struct Sensor { double stamp{0},received{0}; std::string error; };
     struct Pending { sensor_msgs::msg::PointCloud2::ConstSharedPtr msg; double received; };
     bool origin_ready_{false};
-    std::string session_,fault_,world_frame_,config_revision_;
+    std::string session_,fault_,world_frame_,config_revision_,cloud_frame_,base_frame_;
     std::array<double,4> origin_{};
     double origin_rx_{0},odom_rx_{0},odom_stamp_{0},last_ros_{0},last_status_{0};
     double max_age_,max_gap_,max_range_,max_return_range_,min_range_,self_half_length_,self_half_width_,self_min_z_,self_max_z_;

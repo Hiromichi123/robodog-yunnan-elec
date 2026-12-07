@@ -69,13 +69,8 @@ def _start(context):
     bridge = Node(package='core_2026', executable='drone_preset_bridge.py',
                   name='drone_preset_bridge', output='screen',
                   additional_env={"RMW_IMPLEMENTATION":"rmw_cyclonedds_cpp"})
-    # 交底随任务程序启动，与 SLAM/定位是否就绪无关。
-    briefing = Node(package='rl_briefing', executable='briefing_player',
-                    name='briefing_player', output='screen',
-                    additional_env={"RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp"},
-                    parameters=[{'audio_dir': LaunchConfiguration('audio_dir'),
-                                 'device': LaunchConfiguration('audio_device')}])
-    actions = [dog_node, bridge, briefing]
+    # 交底播报播放器已并入 web_server(8088)，这里不再启动，避免重复占用声卡。
+    actions = [dog_node, bridge]
     if takeoff:
         receiver = Node(package='core_2026', executable='start_takeoff_receiver.sh',
                         name='takeoff_thrust_process', output='screen',

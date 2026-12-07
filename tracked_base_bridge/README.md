@@ -50,11 +50,11 @@ command 接受纯命令文本，或 `{"cmd":"enable","seq":1}`。非零 seq 在�
 
 ### USB-PWM（`backend=usbgpio`）
 
-- 模块：USB-GPIO V4（GD32 CDC ACM），协议见《USBGPIO通信协议_V4》。12 路 PWM 分 3 组，同组 4 路共周期；**左右必须接同组两个不同通道**。
-- 引脚：G17–G28 = P1_1–P3_4。`pwm_group`（1–3）+ `left_pwm_channel`/`right_pwm_channel`（1–4），默认 `group=1, left=1, right=2`，即 G17/G18。
+- 模块：USB-GPIO V4（GD32 CDC ACM），协议见《USBGPIO通信协议_V4》。12 路 PWM 分 3 组，同组 4 路共周期；左右使用两个不同的物理通道，支持同组或跨组。
+- 引脚：G17–G28 = P1_1–P3_4。`pwm_group`（1–3）+ `left_pwm_channel`/`right_pwm_channel`（1–4），默认 `group=1, left=1, right=2`，即 G17/G18。可用左右独立组号覆盖共享组号。当前板端接线为第一路 G28（第 3 组第 4 路）、第二路 G20（第 1 组第 4 路），左右待确认。
 - 参数：`serial_port`（建议用 `/dev/serial/by-id/...`，避免与 mavros 的 `/dev/ttyACM0` 抢占）、`serial_baud`（CDC 实际忽略，默认 115200）、`pwm_resolution_counts=120`（1μs）、`pwm_period_counts=20000`（50Hz）。非 50Hz 配置直接拒绝。
 - 初始化：先发 `0x41` 校验固件含 `softWare_V4`（大小写不敏感；误连 FCU 等 CDC 设备会拒绝），再把两个引脚配成 PWM（`0x01` 类型 6）→ 周期（`0x21`）→ 中立占空比（`0x22`）→ 开组（`0x23`）。不做 `0x42` 保存，避免掉电后自动输出。
-- 运行：每帧 `0x22` 一次写四路占空比，左右**同一帧**更新，比 sysfs 的两路非原子写入更安全。退出写中立后 `0x23` 关组。
+- 运行：同组两路由同一条 0x22 更新。跨组时顺序写两帧。写入出错时控制器锁定 FAULT，并尝试将各组恢复中立。退出时尝试回中立并关闭所有已配置组。
 - 每个串口路径有 flock 端口锁，只防本包多实例；不能阻止其他程序打开同一设备。模块无命令回执，DONE 只代表串口写入完成。
 
 ### 板载 sysfs（`backend=sysfs`，保留）

@@ -287,6 +287,14 @@ void DogPlanExecutor::execute(const MissionPlan& plan) {
     }
 
     channel_.announce("mission_done");
+    // 等“任务完成”提示播完再上报 done：和 mission_recv 一样，
+    // 避免页面/语音助手抢话把提示截断（提示由任务执行器触发）
+    {
+        std::string ignore;
+        uint64_t seq = 0;
+        (void)channel_.briefing_status(ignore, seq);
+        (void)wait_briefing_done(20.0, seq);
+    }
     push("done", -1, total, "", "任务完成", "", false);
     RCLCPP_INFO(logger_, "[任务] 「%s」完成（%zu 步）", plan.name.c_str(), total);
 }
@@ -909,7 +917,8 @@ DogPlanExecutor::Outcome DogPlanExecutor::do_ros_pub(const MissionStep& st) {
     if (abort_) { last_error_ = "操作员急停"; return Outcome::Failed; }
 
     // 播报要走“等结果”的路径：先记下当前状态序号，只认发布之后到达的状态
-    const bool is_briefing = st.ros_topic == "/rl_briefing/play";
+    const bool is_briefing = st.ros_topic == "/rl_briefing/play"
+        || st.ros_topic == "/briefing/play";
     uint64_t brief_seq = 0;
     if (is_briefing) {
         std::string ignore;
@@ -1109,7 +1118,7 @@ DogPlanExecutor::Outcome DogPlanExecutor::do_ros_pub(const MissionStep& st) {
         // 交底作业：播放是长任务，等它报 done 再进下一步。
         // 多个操作点位连排时，只有这样才不会“发完就都算完成、声音叠成一团”。
         // 等待上限由音频长度决定，不看 wait_s（那段时长在平台上是给普通话题用的）。
-        return wait_briefing_done(kBriefingWaitS, brief_seq);
+        return wait_briefing_done(kBriefingWaitS, brief_seq, true);
     }
 
     if (st.ros_wait_s > 0.0) {
@@ -1128,7 +1137,8 @@ DogPlanExecutor::Outcome DogPlanExecutor::do_ros_pub(const MissionStep& st) {
 //   done: X      → 播完，本步成功
 //   nothing played / interrupted / stopped → 失败（操作员能看出原因）
 DogPlanExecutor::Outcome DogPlanExecutor::wait_briefing_done(double timeout_s,
-                                                             uint64_t since_seq) {
+                                                             uint64_t since_seq,
+                                                             bool briefing_only) {
     const auto t0 = std::chrono::steady_clock::now();
     rclcpp::Rate rate(kControlHz);
     uint64_t seq = since_seq;
@@ -1145,9 +1155,13 @@ DogPlanExecutor::Outcome DogPlanExecutor::wait_briefing_done(double timeout_s,
             if (status.rfind("playing:", 0) == 0) {
                 started = true;
                 RCLCPP_INFO(logger_, "[任务] 播报中：%s", status.c_str());
-            } else if (status.rfind("done:", 0) == 0) {
+            } else if (status.rfind("done:", 0) == 0 &&
+                       (!briefing_only || status.rfind("done: 交底", 0) == 0)) {
                 RCLCPP_INFO(logger_, "[任务] 播报完成：%s", status.c_str());
                 return Outcome::Ok;
+            } else if (briefing_only && status.rfind("done:", 0) == 0) {
+                // briefing_player 每播完一条音频就发 "done: voice_xxx"，
+                // 交底步骤只认整份播完的 "done: 交底 ..."，单条完成不能当整份结束。
             } else if (status.rfind("nothing played:", 0) == 0) {
                 last_error_ = "播报没有播放任何音频（" + status + "）";
                 return Outcome::Failed;

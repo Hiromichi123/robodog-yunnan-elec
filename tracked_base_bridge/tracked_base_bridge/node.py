@@ -23,9 +23,10 @@ class TrackedBaseNode(Node):
         self.started = time.monotonic()
         self.sequence = 0
         self.velocity_after_ns = time.time_ns()
-        defaults = dict(backend='mock', allow_hardware=False, mapping_confirmed=False,
+        defaults = dict(backend='mock', drive_mode='wheel_pwm', allow_hardware=False, mapping_confirmed=False, input_source='manual',
                         left_chip='', right_chip='', left_channel=-1, right_channel=-1,
                         serial_port='', serial_baud=115200, pwm_group=1,
+                        left_pwm_group=0, right_pwm_group=0,
                         left_pwm_channel=1, right_pwm_channel=2,
                         pwm_resolution_counts=USB_RESOLUTION,
                         pwm_period_counts=USB_PERIOD_COUNTS,
@@ -43,11 +44,14 @@ class TrackedBaseNode(Node):
                     for side in ('left', 'right')]
         config = Config(**{name: p(name) for name in
                            ('track_width_m', 'max_track_speed_mps', 'max_vx_mps', 'max_wz_rps', 'timeout_s')},
-                        left=mappings[0], right=mappings[1])
+                        left=mappings[0], right=mappings[1], drive_mode=p("drive_mode"))
         config.validate()
         backend_name = p('backend')
         if backend_name not in ('mock', 'sysfs', 'usbgpio'):
             raise ValueError('backend must be mock, sysfs or usbgpio')
+        input_source = p('input_source')
+        if input_source not in ('manual', 'navigation'):
+            raise ValueError('input_source must be manual or navigation')
         self.mapping_confirmed = p('mapping_confirmed')
         try:
             if backend_name == 'mock':
@@ -64,6 +68,8 @@ class TrackedBaseNode(Node):
                     [p('left_pwm_channel'), p('right_pwm_channel')], config.neutral,
                     allow_hardware=p('allow_hardware'),
                     mapping_confirmed=self.mapping_confirmed,
+                    groups=[p(f'{side}_pwm_group') or p('pwm_group')
+                            for side in ('left', 'right')],
                     baud=p('serial_baud'),
                     resolution=p('pwm_resolution_counts'),
                     period_counts=p('pwm_period_counts'))
@@ -79,8 +85,16 @@ class TrackedBaseNode(Node):
             self.feedback_pub = self.create_publisher(String, 'feedback', output_qos)
             self.state_pub = self.create_publisher(String, 'cmd_state', output_qos)
             self.heartbeat_pub = self.create_publisher(String, 'heartbeat', output_qos)
-            self.create_subscription(Twist, 'cmd_vel', self.velocity_cb, input_qos)
-            self.create_subscription(String, 'command', self.command_cb, input_qos)
+            velocity_topic = 'rc_cmd_vel' if config.drive_mode == 'rc_mixed' else 'cmd_vel'
+            command_topic = 'command'
+            if input_source == 'navigation':
+                velocity_topic = 'autonomy_cmd_vel'
+                command_topic = 'autonomy_command'
+            velocity_sub = self.create_subscription(Twist, velocity_topic, self.velocity_cb, input_qos)
+            self.velocity_topic = velocity_sub.topic_name
+            self.create_subscription(String, command_topic, self.command_cb, input_qos)
+            if input_source == 'navigation':
+                self.create_subscription(String, 'command', self.manual_stop_cb, input_qos)
             steady = Clock(clock_type=ClockType.STEADY_TIME)
             self.create_timer(0.02, self.tick, clock=steady)
             self.create_timer(0.5, self.heartbeat, clock=steady)
@@ -105,6 +119,15 @@ class TrackedBaseNode(Node):
             return
         self.controller.velocity(msg.linear.x, msg.angular.z,
                                  (msg.linear.y, msg.linear.z, msg.angular.x, msg.angular.y))
+
+    def manual_stop_cb(self, msg, info):
+        from .protocol import parse_command
+        try:
+            cmd, _ = parse_command(msg.data)
+        except ValueError:
+            return
+        if cmd == 'disable':
+            self.command_cb(msg, info)
 
     def command_cb(self, msg, info):
         source = info.get('source_timestamp', 0) if isinstance(info, dict) else info.source_timestamp
@@ -138,6 +161,7 @@ class TrackedBaseNode(Node):
         self.sequence += 1
         c = self.controller
         data = dict(seq=self.sequence, model='tracked_base', backend=self.backend.name,
+                    drive_mode=c.config.drive_mode, velocity_topic=self.velocity_topic,
                     mapping_confirmed=self.mapping_confirmed, state=c.state,
                     armed=c.state == 'ENABLED', nav=c.state == 'ENABLED', active_seq=0,
                     uptime_ms=int((time.monotonic() - self.started) * 1000),

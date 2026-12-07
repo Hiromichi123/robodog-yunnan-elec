@@ -1,7 +1,7 @@
 #!/bin/bash
 set -eu
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-export LD_LIBRARY_PATH="$HOME/micromamba/envs/ros/lib:$HOME/fastlivo_ws/install/fast_livo/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$HOME/micromamba/envs/ros/lib:${LD_LIBRARY_PATH:-}"
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
 safety_helper="$HOME/ros2_ws/install/lib/core_2026/start_local_safety.py"
 safety_mode=$(python "$safety_helper" --mode)
@@ -79,7 +79,7 @@ if [ "$safety_mode" != disabled ]; then
  safety_pid=$!;children+=("$safety_pid")
 fi
 nice -n 10 "$HOME/ros2_ws/install/lib/point_lio/pointlio_mapping" --ros-args \
- --params-file "$HOME/pointlio_mesh/mid360_mesh.yaml" --log-level warn &
+ --params-file "$HOME/ros2_ws/config/pointlio_mid360.yaml" --log-level warn &
 mapper_pid=$!;children+=("$mapper_pid")
 # If reconstruction exits unexpectedly, stop rather than pretending to keep saving.
 geometry_warned=0

@@ -42,12 +42,15 @@ class Config:
     timeout_s: float = 0.5
     left: Mapping = field(default_factory=Mapping)
     right: Mapping = field(default_factory=Mapping)
+    drive_mode: str = "wheel_pwm"
 
     def validate(self):
         for name in ('track_width_m', 'max_track_speed_mps', 'max_vx_mps', 'max_wz_rps', 'timeout_s'):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(name + ' must be finite and positive')
+        if self.drive_mode not in ("wheel_pwm", "rc_mixed"):
+            raise ValueError("drive_mode must be wheel_pwm or rc_mixed")
         self.left.validate()
         self.right.validate()
 
@@ -62,6 +65,10 @@ class Config:
             raise ValueError('only linear.x and angular.z are supported')
         scale = max(1.0, abs(vx) / self.max_vx_mps, abs(wz) / self.max_wz_rps)
         vx, wz = vx / scale, wz / scale
+        if self.drive_mode == "rc_mixed":
+            # The receiver performs the wheel mix. Positive yaw means left turn.
+            return (self.left.pulse(vx / self.max_vx_mps),
+                    self.right.pulse(wz / self.max_wz_rps))
         left = vx - wz * self.track_width_m / 2
         right = vx + wz * self.track_width_m / 2
         scale = max(1.0, abs(left) / self.max_track_speed_mps, abs(right) / self.max_track_speed_mps)

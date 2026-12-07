@@ -17,4 +17,4 @@ ROBODOG_SAFETY_SNAPSHOT=$(python3 "$HOME/ros2_ws/install/lib/core_2026/start_loc
 export ROBODOG_SAFETY_SNAPSHOT
 export MAMBA_ROOT_PREFIX="${MAMBA_ROOT_PREFIX:-$HOME/micromamba}"
 exec "$HOME/.local/bin/micromamba" run -n ros bash -c \
- 'source "$HOME/ros2_ws/install/setup.bash" && source "$HOME/fastlivo_ws/install/setup.bash" && exec bash "$HOME/pointlio_inner.sh"'
+ 'source "$HOME/ros2_ws/install/setup.bash" && exec bash "$HOME/pointlio_inner.sh"'

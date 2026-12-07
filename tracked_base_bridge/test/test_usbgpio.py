@@ -166,3 +166,34 @@ def test_pulse_conversion():
     for bad in (999, 2001, 1500.0, True):
         with pytest.raises(ValueError):
             _usb_count(bad, 120)
+
+
+def test_cross_group_frames_and_partial_write_recovery(tmp_path):
+    from tracked_base_bridge.core import Config, Controller, Mapping
+
+    pwm, transport = make(tmp_path, groups=(3, 1), channels=(4, 4))
+    assert transport.frames[:4] == [
+        b'\x41', b'\x23\x03\x00', b'\x23\x01\x00', pin_frame([28, 20]),
+    ]
+    assert transport.frames[4:6] == [
+        b'\x21\x03\x78\x00\x20\x4e\x00\x00\x80',
+        b'\x21\x01\x78\x00\x20\x4e\x00\x00\x80',
+    ]
+    neutral3 = duty_frame(3, [0, 0, 0, NEUTRAL])
+    neutral1 = duty_frame(1, [0, 0, 0, NEUTRAL])
+    assert transport.frames[6:] == [neutral3, neutral1, b'\x23\x03\x01', b'\x23\x01\x01']
+    pwm.write(1200, 1800)
+    assert transport.frames[-2:] == [
+        duty_frame(3, [0, 0, 0, 1200]), duty_frame(1, [0, 0, 0, 1800]),
+    ]
+
+    mapping = Mapping(1000, NEUTRAL, 2000)
+    config = Config(0.4, 0.5, 0.5, 1.0, 0.5, mapping, mapping)
+    controller = Controller(config, pwm)
+    bad_frame = duty_frame(1, [0, 0, 0, 1800])
+    transport.fail_on = lambda frame: OSError('group 1 failed') if frame == bad_frame else None
+    assert controller._write((1200, 1800)) is False
+    assert controller.state == 'FAULT'
+    assert transport.frames[-3:] == [duty_frame(3, [0, 0, 0, 1200]), neutral3, neutral1]
+    pwm.close()
+    assert transport.frames[-4:] == [neutral3, neutral1, b'\x23\x03\x00', b'\x23\x01\x00']

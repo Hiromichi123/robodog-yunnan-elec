@@ -76,7 +76,10 @@ private:
      * 发布 /rl_briefing/play 后一直等到 briefing_player 报 done / 失败。
      * since_seq 是发布前记下的状态序号，只认这之后到达的状态。
      */
-    Outcome wait_briefing_done(double timeout_s, uint64_t since_seq);
+    // briefing_only=true 时只认整份交底的 "done: 交底 ..."，
+    // 忽略 briefing_player 每条音频的 "done: voice_xxx"。
+    Outcome wait_briefing_done(double timeout_s, uint64_t since_seq,
+                               bool briefing_only = false);
     // 动作型运控命令（起立/趴下）：accepted 只说明运控收下了命令，
     // 还要等 /rl_real/posture 真正到位，否则下一条命令会在动作途中把它掐断。
     Outcome wait_posture(const std::string& target, double timeout_s);

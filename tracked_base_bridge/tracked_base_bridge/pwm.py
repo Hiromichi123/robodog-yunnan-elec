@@ -248,9 +248,13 @@ class SysfsPWM:
                     if time.monotonic() >= deadline:
                         raise TimeoutError('PWM export did not appear')
                     time.sleep(0.01)
+                # Rockchip rejects apply(disabled) while the period is zero.
+                if int((path / 'period').read_text()) == 0:
+                    self._put(path / 'period', PERIOD_NS)
                 self._put(path / 'enable', 0)
                 self._put(path / 'duty_cycle', 0)
-                self._put(path / 'period', PERIOD_NS)
+                if int((path / 'period').read_text()) != PERIOD_NS:
+                    self._put(path / 'period', PERIOD_NS)
                 self._put(path / 'polarity', 'normal')
             self.write(*self.neutral)
             for path in self.paths:
@@ -312,11 +316,10 @@ class SysfsPWM:
 
 
 class UsbGpioPWM:
-    """Two channels of one USB-GPIO V4 PWM group, 50 Hz, 1000..2000 us.
+    """Two USB-GPIO V4 PWM outputs at 50 Hz.
 
-    Both sides share one ``0x22`` duty frame, so a pair update is atomic on
-    the wire. Init order is: verify firmware, configure the two pins as PWM,
-    set period, write neutral duty, enable the group.
+    Same-group channels share one duty frame. Different groups are written
+    sequentially, so the two outputs can briefly have different update times.
     """
 
     name = 'usbgpio'
@@ -324,16 +327,19 @@ class UsbGpioPWM:
     def __init__(self, serial_port, group, channels, neutral, *,
                  allow_hardware=False, mapping_confirmed=False, baud=115200,
                  resolution=USB_RESOLUTION, period_counts=USB_PERIOD_COUNTS,
-                 transport=None, lock_dir=None, require_firmware=True):
+                 transport=None, lock_dir=None, require_firmware=True, groups=None):
         if allow_hardware is not True or mapping_confirmed is not True:
             raise ValueError('hardware requires allow_hardware and mapping_confirmed')
         if not isinstance(serial_port, str) or not serial_port:
             raise ValueError('serial_port required')
-        if type(group) is not int or not 1 <= group <= 3:
-            raise ValueError('PWM group must be an integer in 1..3')
-        if (len(channels) != 2 or any(type(c) is not int or not 1 <= c <= 4 for c in channels) or
-                channels[0] == channels[1]):
-            raise ValueError('two distinct PWM channels in 1..4 required')
+        groups = (group, group) if groups is None else tuple(groups)
+        if len(groups) != 2 or any(type(g) is not int or not 1 <= g <= 3 for g in groups):
+            raise ValueError('each PWM group must be an integer in 1..3')
+        if len(channels) != 2 or any(type(c) is not int or not 1 <= c <= 4 for c in channels):
+            raise ValueError('each PWM channel must be an integer in 1..4')
+        outputs = tuple(zip(groups, channels))
+        if outputs[0] == outputs[1]:
+            raise ValueError('left and right PWM outputs must be distinct')
         if type(baud) is not int or baud not in USB_BAUDS:
             raise ValueError('unsupported baud rate')
         if type(resolution) is not int or not 1 <= resolution <= 65535:
@@ -343,30 +349,43 @@ class UsbGpioPWM:
         frequency = USB_CLOCK_HZ / resolution / period_counts
         if abs(frequency - 50.0) > 0.5:
             raise ValueError('resolution and period must give 50 Hz, got %.3f Hz' % frequency)
-        self.serial_port, self.group, self.channels = serial_port, group, tuple(channels)
+        self.outputs = outputs
+        self.group_levels = {}
+        for output_group, channel in outputs:
+            self.group_levels[output_group] = (
+                self.group_levels.get(output_group, 0) | (1 << (channel + 3))
+            )
         self.resolution, self.period_counts = resolution, period_counts
         self.neutral = tuple(neutral)
         if len(self.neutral) != 2:
             raise ValueError('exactly two neutral pulse widths required')
         self.neutral_counts = self._counts(*self.neutral)
         # G17..G28 map to groups 1..3, channels 1..4 (P1_1 = G17).
-        self.pins = tuple(16 + 4 * (group - 1) + channel for channel in channels)
-        self.level_byte = sum(1 << (channel - 1) for channel in channels) << 4
+        pins = tuple(16 + 4 * (g - 1) + c for g, c in outputs)
         self.closed = False
         self.lock = None
         self.transport = transport if transport is not None else SerialTransport(serial_port, baud)
         self.lock = _acquire_port_lock(serial_port, lock_dir)
+        configuring = False
         try:
             self.transport.open()
             if require_firmware:
                 self._verify_firmware()
-            self._send(_pin_config_frame(self.pins))
-            self._send(_period_frame(group, resolution, period_counts, self.level_byte))
-            self._send(self._duty(self.neutral_counts))
-            self._send(_enable_frame(group, 1))
+            configuring = True
+            if len(self.group_levels) > 1:
+                self._send_all(_enable_frame(g, 0) for g in self.group_levels)
+            self._send(_pin_config_frame(pins))
+            for g, levels in self.group_levels.items():
+                self._send(_period_frame(g, resolution, period_counts, levels))
+            self.safe_stop()
+            for g in self.group_levels:
+                self._send(_enable_frame(g, 1))
         except BaseException:
             try:
-                self._cleanup()
+                if configuring:
+                    self.close()
+                else:
+                    self._cleanup()
             except Exception:
                 pass
             raise
@@ -378,16 +397,24 @@ class UsbGpioPWM:
             raise ValueError('USB-GPIO V4 firmware not recognized: %r' % reply[:64])
 
     def _counts(self, left, right):
-        counts = [0, 0, 0, 0]
-        for channel, pulse in zip(self.channels, (left, right)):
+        counts = {g: [0, 0, 0, 0] for g in self.group_levels}
+        for (group, channel), pulse in zip(self.outputs, (left, right)):
             value = _usb_count(pulse, self.resolution)
             if value > self.period_counts:
                 raise ValueError('pulse exceeds PWM period')
-            counts[channel - 1] = value
+            counts[group][channel - 1] = value
         return counts
 
-    def _duty(self, counts):
-        return _duty_frame(self.group, counts)
+    def _send_all(self, frames):
+        first_error = None
+        for frame in frames:
+            try:
+                self._send(frame)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def _send(self, frame):
         if self.closed:
@@ -396,10 +423,11 @@ class UsbGpioPWM:
         self.transport.write(frame)
 
     def write(self, left, right):
-        self._send(self._duty(self._counts(left, right)))
+        for group, counts in self._counts(left, right).items():
+            self._send(_duty_frame(group, counts))
 
     def safe_stop(self):
-        self._send(self._duty(list(self.neutral_counts)))
+        self._send_all(_duty_frame(g, counts) for g, counts in self.neutral_counts.items())
 
     def _cleanup(self):
         errors = []
@@ -425,7 +453,7 @@ class UsbGpioPWM:
         except Exception as exc:
             errors.append(exc)
         try:
-            self._send(_enable_frame(self.group, 0))
+            self._send_all(_enable_frame(g, 0) for g in self.group_levels)
         except Exception as exc:
             errors.append(exc)
         try:
