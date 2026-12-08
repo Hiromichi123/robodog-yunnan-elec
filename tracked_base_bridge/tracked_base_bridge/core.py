@@ -11,6 +11,7 @@ class Mapping:
     forward_us: int = 2000
     inverted: bool = False
     deadband: float = 0.02
+    min_effective_us: int = 0
 
     def validate(self):
         values = (self.reverse_us, self.neutral_us, self.forward_us)
@@ -20,6 +21,9 @@ class Mapping:
             raise ValueError('require 1000 <= reverse < neutral < forward <= 2000 us')
         if not math.isfinite(self.deadband) or not 0 <= self.deadband < 1:
             raise ValueError('deadband must be finite in [0, 1)')
+        if type(self.min_effective_us) is not int or not 0 <= self.min_effective_us <= min(
+                self.forward_us-self.neutral_us, self.neutral_us-self.reverse_us):
+            raise ValueError('minimum effective PWM must fit both pulse spans')
         if type(self.inverted) is not bool:
             raise ValueError('inverted must be boolean')
 
@@ -30,7 +34,16 @@ class Mapping:
             return self.neutral_us
         value = math.copysign((abs(value) - self.deadband) / (1 - self.deadband), value)
         span = self.forward_us - self.neutral_us if value > 0 else self.neutral_us - self.reverse_us
-        return round(self.neutral_us + value * span)
+        offset = math.copysign(self.min_effective_us + abs(value) * (span-self.min_effective_us), value)
+        return round(self.neutral_us + offset)
+
+
+    def linear_pulse(self, compensated):
+        """Encode an already compensated mix, with no second deadband/boost."""
+        value = -compensated if self.inverted else compensated
+        value = max(-1.0, min(1.0, value))
+        span = self.forward_us-self.neutral_us if value >= 0 else self.neutral_us-self.reverse_us
+        return round(self.neutral_us + value*span)
 
 
 @dataclass(frozen=True)
@@ -43,6 +56,7 @@ class Config:
     left: Mapping = field(default_factory=Mapping)
     right: Mapping = field(default_factory=Mapping)
     drive_mode: str = "wheel_pwm"
+    rc_wheel_compensation: bool = False
 
     def validate(self):
         for name in ('track_width_m', 'max_track_speed_mps', 'max_vx_mps', 'max_wz_rps', 'timeout_s'):
@@ -51,6 +65,8 @@ class Config:
                 raise ValueError(name + ' must be finite and positive')
         if self.drive_mode not in ("wheel_pwm", "rc_mixed"):
             raise ValueError("drive_mode must be wheel_pwm or rc_mixed")
+        if type(self.rc_wheel_compensation) is not bool:
+            raise ValueError("rc_wheel_compensation must be boolean")
         self.left.validate()
         self.right.validate()
 
@@ -67,8 +83,27 @@ class Config:
         vx, wz = vx / scale, wz / scale
         if self.drive_mode == "rc_mixed":
             # The receiver performs the wheel mix. Positive yaw means left turn.
-            return (self.left.pulse(vx / self.max_vx_mps),
-                    self.right.pulse(wz / self.max_wz_rps))
+            throttle, steering = vx/self.max_vx_mps, wz/self.max_wz_rps
+            if not self.rc_wheel_compensation:
+                return self.left.pulse(throttle), self.right.pulse(steering)
+            # Compensate virtual wheel demands BEFORE converting back to RC axes.
+            # Independent minimum offsets on throttle/steering can cancel one
+            # physical wheel even when both requested wheel speeds are nonzero.
+            wheels = (throttle-steering, throttle+steering)
+            peak = max(1.0, *(abs(v) for v in wheels))
+            deadband = max(self.left.deadband, self.right.deadband)
+            minimum = max(m.min_effective_us/min(m.forward_us-m.neutral_us,
+                                                 m.neutral_us-m.reverse_us)
+                          for m in (self.left,self.right))
+            def compensate(v):
+                v /= peak
+                if abs(v) <= deadband:
+                    return 0.0
+                amount = (abs(v)-deadband)/(1.0-deadband)
+                return math.copysign(minimum+amount*(1.0-minimum),v)
+            left, right = (compensate(v) for v in wheels)
+            return (self.left.linear_pulse((left+right)/2.0),
+                    self.right.linear_pulse((right-left)/2.0))
         left = vx - wz * self.track_width_m / 2
         right = vx + wz * self.track_width_m / 2
         scale = max(1.0, abs(left) / self.max_track_speed_mps, abs(right) / self.max_track_speed_mps)

@@ -23,7 +23,7 @@ class TrackedBaseNode(Node):
         self.started = time.monotonic()
         self.sequence = 0
         self.velocity_after_ns = time.time_ns()
-        defaults = dict(backend='mock', drive_mode='wheel_pwm', allow_hardware=False, mapping_confirmed=False, input_source='manual',
+        defaults = dict(navigation_rc_compensation=True, backend='mock', drive_mode='wheel_pwm', allow_hardware=False, mapping_confirmed=False, input_source='manual',
                         left_chip='', right_chip='', left_channel=-1, right_channel=-1,
                         serial_port='', serial_baud=115200, pwm_group=1,
                         left_pwm_group=0, right_pwm_group=0,
@@ -35,16 +35,17 @@ class TrackedBaseNode(Node):
         for side in ('left', 'right'):
             defaults.update({f'{side}_reverse_us': 1000, f'{side}_neutral_us': 1500,
                              f'{side}_forward_us': 2000, f'{side}_inverted': False,
-                             f'{side}_deadband': 0.02})
+                             f'{side}_deadband': 0.02, f'{side}_min_effective_us': 0})
         for name, value in defaults.items():
             self.declare_parameter(name, value)
         p = lambda name: self.get_parameter(name).value
         mappings = [Mapping(**{key: p(f'{side}_{key}') for key in
-                               ('reverse_us', 'neutral_us', 'forward_us', 'inverted', 'deadband')})
+                               ('reverse_us', 'neutral_us', 'forward_us', 'inverted', 'deadband', 'min_effective_us')})
                     for side in ('left', 'right')]
         config = Config(**{name: p(name) for name in
                            ('track_width_m', 'max_track_speed_mps', 'max_vx_mps', 'max_wz_rps', 'timeout_s')},
-                        left=mappings[0], right=mappings[1], drive_mode=p("drive_mode"))
+                        left=mappings[0], right=mappings[1], drive_mode=p("drive_mode"),
+                        rc_wheel_compensation=p("navigation_rc_compensation") and p("input_source") == "navigation")
         config.validate()
         backend_name = p('backend')
         if backend_name not in ('mock', 'sysfs', 'usbgpio'):
@@ -161,7 +162,9 @@ class TrackedBaseNode(Node):
         self.sequence += 1
         c = self.controller
         data = dict(seq=self.sequence, model='tracked_base', backend=self.backend.name,
-                    drive_mode=c.config.drive_mode, velocity_topic=self.velocity_topic,
+                    drive_mode=c.config.drive_mode, velocity_topic=self.velocity_topic, max_vx_mps=c.config.max_vx_mps, max_wz_rps=c.config.max_wz_rps,
+                    minimum_pulse_offset_us=[c.config.left.min_effective_us,c.config.right.min_effective_us],
+                    rc_wheel_compensation=c.config.rc_wheel_compensation,
                     mapping_confirmed=self.mapping_confirmed, state=c.state,
                     armed=c.state == 'ENABLED', nav=c.state == 'ENABLED', active_seq=0,
                     uptime_ms=int((time.monotonic() - self.started) * 1000),

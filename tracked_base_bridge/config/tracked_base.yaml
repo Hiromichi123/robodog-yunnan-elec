@@ -1,8 +1,10 @@
 /tracked_base/tracked_base_bridge:
   ros__parameters:
     # backend: mock | sysfs | usbgpio
-    backend: sysfs
-    drive_mode: rc_mixed
+    backend: mock
+    # Compensate virtual wheels before external RC mix in navigation mode.
+    navigation_rc_compensation: true
+    drive_mode: wheel_pwm
     input_source: manual
     allow_hardware: false
     mapping_confirmed: false
@@ -27,16 +29,18 @@
     # EXAMPLE geometry and ESC map, not hardware calibration.
     track_width_m: 0.4
     max_track_speed_mps: 0.5
-    max_vx_mps: 0.5
-    max_wz_rps: 2.5
+    max_vx_mps: 0.7
+    max_wz_rps: 0.7
     timeout_s: 2.0
     left_reverse_us: 1200
     left_neutral_us: 1500
     left_forward_us: 1800
     left_inverted: false
     left_deadband: 0.02
+    left_min_effective_us: 50
     right_reverse_us: 1200
     right_neutral_us: 1500
     right_forward_us: 1800
     right_inverted: true
     right_deadband: 0.02
+    right_min_effective_us: 50

@@ -25,6 +25,7 @@ public:
         double obstacle_max_height{0.72};
         double free_ttl{0.8};
         double floor_ttl{1.5};
+        double obstacle_ttl{1.5};
         int clear_frames{3};
     };
     explicit EvidenceGrid(const Config& c) : c_(c) {
@@ -32,7 +33,8 @@ public:
             c.width < 20 || c.width > 160 || !std::isfinite(c.ground_z) ||
             !std::isfinite(c.floor_tolerance) || !std::isfinite(c.obstacle_min_height) ||
             !std::isfinite(c.obstacle_max_height) || !std::isfinite(c.free_ttl) ||
-            !std::isfinite(c.floor_ttl) ||
+            !std::isfinite(c.floor_ttl) || !std::isfinite(c.obstacle_ttl) ||
+            c.obstacle_ttl<0.2 || c.obstacle_ttl>10.0 ||
             !(c.floor_tolerance > 0 && c.floor_tolerance < c.obstacle_min_height) ||
             !(c.obstacle_min_height > 0 && c.obstacle_max_height > c.obstacle_min_height) ||
             !(c.free_ttl > 0 && c.floor_ttl > 0) || c.clear_frames < 2)
@@ -117,9 +119,12 @@ public:
         std::vector<std::int8_t> out(cells_.size(),-1);
         for (std::size_t i=0; i<cells_.size(); ++i) {
             const auto& c=cells_[i];
-            if (std::any_of(c.occupied.begin(),c.occupied.end(),[](bool x){return x;})) {
-                out[i]=100; continue;  // expiry alone must never remove an obstacle
-            }
+            bool occupied=false;
+            for (int b=0;b<kBands;++b)
+                occupied=occupied || (c.occupied[b] && now>=c.hit[b] && now-c.hit[b]<=c_.obstacle_ttl);
+            if (occupied) {out[i]=100;continue;}
+            // Expired hits are no longer occupied evidence. Unobserved space
+            // remains unknown unless recent floor and clearing rays prove free.
             bool free=now>=c.floor && now-c.floor<=c_.floor_ttl;
             for (int b=0; b<kBands; ++b)
                 free=free && c.clear_count[b]>=c_.clear_frames && now>=c.seen[b] &&

@@ -65,7 +65,17 @@ public:
         c.obstacle_max_height=declare_parameter<double>("obstacle_max_height",0.72,fixed);
         c.free_ttl=declare_parameter<double>("free_ttl_s",0.8,fixed);
         c.floor_ttl=declare_parameter<double>("floor_ttl_s",1.5,fixed);
+        c.obstacle_ttl=declare_parameter<double>("obstacle_ttl_s",1.5,fixed);
+        c.floor_tolerance=declare_parameter<double>("floor_tolerance",0.035,fixed);
+        c.clear_frames=declare_parameter<int>("clear_frames",3,fixed);
         grid_=std::make_unique<local_safety::EvidenceGrid>(c);
+        jump_distance_=declare_parameter<double>("jump_distance_02s_m",1.0,fixed);
+        jump_angle_=declare_parameter<double>("jump_angle_02s_deg",90.0,fixed)*std::acos(-1.)/180.;
+        startup_stable_s_=declare_parameter<double>("startup_stable_s",3.0,fixed);
+        if (!std::isfinite(jump_distance_) || jump_distance_<.2 || jump_distance_>5 ||
+            !std::isfinite(jump_angle_) || jump_angle_<10.*std::acos(-1.)/180. || jump_angle_>std::acos(-1.) ||
+            !std::isfinite(startup_stable_s_) || startup_stable_s_<.5 || startup_stable_s_>10)
+            throw std::invalid_argument("invalid pose guard tuning");
         max_age_=declare_parameter<double>("max_observation_age_s",0.40,fixed);
         max_gap_=declare_parameter<double>("max_pose_gap_s",0.20,fixed);
         max_range_=declare_parameter<double>("max_range_m",5.0,fixed);
@@ -107,6 +117,7 @@ public:
 private:
     void reset_map() {
         grid_->clear(); poses_.clear();
+        odom_ready_=false; odom_stable_since_=0;
         pending_.clear();
         sensor_=Sensor{};
         odom_rx_=0; odom_stamp_=0; world_frame_.clear(); fault_.clear();
@@ -144,11 +155,21 @@ private:
             const double dt=s-last.stamp;
             if (dt==0) return;  // duplicates cannot refresh the watchdog
             if (dt<0 || dt>1.0 || m.header.frame_id!=world_frame_ ||
-                (pose.getOrigin()-last.value.getOrigin()).length()>0.15+1.0*dt ||
-                pose.getRotation().angleShortestPath(last.value.getRotation())>0.15+2.0*dt) {
-                fault_="odometry_reset_or_jump_restart_navigation_required"; grid_->clear(); return;
+                // Preserve the existing time-scaled allowance: at dt=0.2 s,
+                // permit 1 metre and 90 degrees before declaring a jump.
+                (pose.getOrigin()-last.value.getOrigin()).length()>0.15+(jump_distance_-.15)*dt/.2 ||
+                pose.getRotation().angleShortestPath(last.value.getRotation())>0.15+(jump_angle_-.15)*dt/.2) {
+                if (odom_ready_) {
+                    fault_="odometry_reset_or_jump_restart_navigation_required"; grid_->clear(); return;
+                }
+                // SLAM initialization may adjust its pose. Do not declare any
+                // traversable map until three seconds of continuous stable poses.
+                grid_->clear(); poses_.clear(); pending_.clear(); sensor_=Sensor{};
+                odom_stable_since_=steady_s();
             }
         }
+        if (odom_stable_since_<=0) odom_stable_since_=steady_s();
+        if (steady_s()-odom_stable_since_>=startup_stable_s_) odom_ready_=true;
         world_frame_=m.header.frame_id; poses_.push_back({s,pose});
         while (poses_.size()>80) poses_.pop_front();
         odom_rx_=steady_s(); odom_stamp_=s;
@@ -164,7 +185,7 @@ private:
     bool cloud(const sensor_msgs::msg::PointCloud2& m,double rx) {
         const double s=stamp_s(m.header.stamp), current=now().seconds();
         const double acquired_steady=steady_s()-std::max(0.0,current-s);
-        if (!origin_ready_ || !fault_.empty()) return false;
+        if (!origin_ready_ || !odom_ready_ || !fault_.empty()) return false;
         if (sensor_.stamp>0 && s<sensor_.stamp-0.01) {
             fault_="sensor_time_reversed_restart_navigation_required"; grid_->clear(); return false;
         }
@@ -243,7 +264,7 @@ private:
         while (!pending_.empty()) {
             const auto& next=pending_.front();
             const double stamp=stamp_s(next.msg->header.stamp);
-            if (!poses_.empty() && stamp>poses_.back().stamp && t-next.received<0.15) break;
+            if (!poses_.empty() && stamp>poses_.back().stamp && t-next.received<max_gap_) break;
             cloud(*next.msg,next.received); pending_.pop_front();
         }
         ros2_tools::msg::LocalSafetyMap out;
@@ -256,6 +277,7 @@ private:
         out.observation_age_s=static_cast<float>(age);
         if (!origin_ready_ || publish_steady-origin_rx_>2.5) out.reason="navigation_origin_missing_or_stale";
         else if (!fault_.empty()) out.reason=fault_;
+        else if (!odom_ready_) out.reason="odometry_initializing_wait_stable";
         else if (odom_rx_<=0 || publish_steady-odom_rx_>max_age_) out.reason="odometry_missing_or_stale";
         else if (age>max_age_) out.reason="sensor_acquisition_stale_or_missing";
         else if (!sensor_.error.empty()) out.reason="invalid_sensor_frame";
@@ -275,7 +297,7 @@ private:
             const nlohmann::json perception={
                 {"ground_z",c.ground_z}, {"obstacle_min_height",c.obstacle_min_height},
                 {"obstacle_max_height",c.obstacle_max_height}, {"free_ttl_s",c.free_ttl},
-                {"floor_ttl_s",c.floor_ttl}, {"max_observation_age_s",max_age_},
+                {"floor_ttl_s",c.floor_ttl}, {"obstacle_ttl_s",c.obstacle_ttl}, {"max_observation_age_s",max_age_},
                 {"max_pose_gap_s",max_gap_}, {"max_range_m",max_range_}
             };
             std_msgs::msg::String status;
@@ -297,8 +319,11 @@ private:
     bool origin_ready_{false};
     std::string session_,fault_,world_frame_,config_revision_,cloud_frame_,base_frame_;
     std::array<double,4> origin_{};
+    bool odom_ready_{false};
+    double odom_stable_since_{0};
     double origin_rx_{0},odom_rx_{0},odom_stamp_{0},last_ros_{0},last_status_{0};
     double max_age_,max_gap_,max_range_,max_return_range_,min_range_,self_half_length_,self_half_width_,self_min_z_,self_max_z_;
+    double jump_distance_,jump_angle_,startup_stable_s_;
     int max_clear_rays_;
     std::uint64_t sequence_{0};
     Sensor sensor_;

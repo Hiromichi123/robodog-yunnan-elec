@@ -75,7 +75,9 @@ int main() {
     check(at(g,4.1)==-1,"free expires to unknown");
     g.begin_frame();g.ray({{-0.4,0.05,0.1}},{{1.05,0.05,0.1}});g.end_frame(4.2);
     check(at(g,4.2)==100,"thin low hit occupies immediately");
-    check(at(g,100)==100,"age alone never clears occupied");
+    check(at(g,5.69)==100,"obstacle persists while evidence is fresh");
+    check(at(g,5.71)==-1,"expired obstacle becomes unknown without free evidence");
+    check(at(g,100)==-1,"unobserved obstacle is not permanent");
     g.begin_frame();g.ray({{-0.4,0.05,0.65}},{{2.05,0.05,0.65}});g.end_frame(4.3);
     check(at(g,4.3)==100,"high ray cannot erase low obstacle");
     free_frame(g,4.4);free_frame(g,4.5);
@@ -127,6 +129,20 @@ int main() {
     check(at(g,12.1)==100,"near real obstacle remains occupied");
     check(local_safety::sensor_return_in_range(10,0,0,.3,10),"ten metre input boundary accepted");
     check(!local_safety::sensor_return_in_range(10.001,0,0,.3,10),"beyond ten metre input rejected");
+    Grid expiry(c);expiry.recenter(0,0);
+    expiry.begin_frame();expiry.ray({{0,.05,.1}},{{1.05,.05,.1}});expiry.end_frame(20.);
+    check(at(expiry,21.49)==100,"single noise hit retained until TTL");
+    expiry.begin_frame();expiry.end_frame(21.6);
+    check(at(expiry,21.6)==-1,"unseen noise expires even with empty scans");
+    expiry.begin_frame();expiry.ray({{0,.05,.1}},{{1.05,.05,.1}});expiry.end_frame(22.);
+    expiry.begin_frame();expiry.ray({{0,.05,.1}},{{1.05,.05,.1}});expiry.end_frame(23.);
+    check(at(expiry,24.49)==100,"repeated real hits renew the lifetime");
+    expiry.begin_frame();expiry.ray({{0,.05,.1}},{{1.05,.05,.1}});expiry.end_frame(22.1);
+    check(at(expiry,24.51)==-1,"queued old hits cannot renew evidence");
+    for(double ttl : {0.,-1.,11.,std::numeric_limits<double>::quiet_NaN()}) {
+      bool bad=false;try{auto v=c;v.obstacle_ttl=ttl;Grid rejected_grid(v);}catch(const std::invalid_argument&){bad=true;}
+      check(bad,"invalid obstacle TTL rejected");
+    }
     bool rejected=false;
     try { auto bad=c;bad.resolution=0;Grid invalid(bad); } catch(const std::invalid_argument&) {rejected=true;}
     check(rejected,"invalid resolution rejected");

@@ -56,7 +56,7 @@ inline bool valid_config(const Config& c) {
            c.reaction_s > 0.0 && c.reaction_s <= 3.0 &&
            c.decel >= 0.01 && c.decel <= 5.0 &&
            c.angular_decel >= 0.01 && c.angular_decel <= 10.0 &&
-           c.max_vx > 0.0 && c.max_vx <= 0.5 && c.max_wz > 0.0 && c.max_wz <= 1.0 &&
+           c.max_vx > 0.0 && c.max_vx <= 0.7 && c.max_wz > 0.0 && c.max_wz <= 1.0 &&
            c.max_lateral_shift <= 3.0 && c.max_longitudinal_loss <= 1.0 &&
            c.rollout_s >= 0.1 && c.rollout_s <= 3.0 && c.hard_margin <= .20 &&
            c.buffer_max_vx > 0 && c.buffer_max_vx <= .5 && c.buffer_max_wz > 0 && c.buffer_max_wz <= 1.;
