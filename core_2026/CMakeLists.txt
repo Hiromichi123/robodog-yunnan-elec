@@ -132,6 +132,12 @@ target_include_directories(local_safety_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_
 ament_target_dependencies(local_safety_selftest rclcpp rcl_interfaces ros2_tools std_msgs nav_msgs)
 add_executable(local_recovery_selftest test/local_recovery_selftest.cpp)
 target_include_directories(local_recovery_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# 振荡判定回归（v2.4-R13）。纯头文件，不依赖 ROS/硬件，必须有：
+# R12 的 no_net_progress 判据曾因「跟上一窗口比」而被绕圈打穿，十轮预算要到
+# 121s，永远追不上 75s 的 episode_timeout。这条用例把「约 60s 报
+# stall_rounds_exhausted」和「合法绕障不误杀」两个方向都锁死。
+add_executable(oscillation_selftest test/oscillation_selftest.cpp)
+target_include_directories(oscillation_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_executable(soft_buffer_selftest test/soft_buffer_selftest.cpp)
 target_include_directories(soft_buffer_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_executable(local_navigation_selftest test/local_navigation_selftest.cpp)

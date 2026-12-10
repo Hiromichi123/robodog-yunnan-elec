@@ -125,10 +125,29 @@ public:
             if (occupied) {out[i]=100;continue;}
             // Expired hits are no longer occupied evidence. Unobserved space
             // remains unknown unless recent floor and clearing rays prove free.
-            bool free=now>=c.floor && now-c.floor<=c_.floor_ttl;
+            // v2.4-R16: 去掉对 floor 证据的硬依赖，并把「跨全部 6 个高度带」的
+            // 与逻辑改成「任一带达标」。两个改动缺一不可，原因见下：
+            //
+            // 1) floor 证据在这台车上永远为 0。JT16 的 16 条波束俯仰角全部为正
+            //    (+0.60°~+40.66°)，装高 0.5 m，视线朝上，base 系与地面带
+            //    (|z|<=floor_tolerance) 完全没有交点。实测 4704 点里
+            //    |h|<=0.035 的点数是 0，因此 `now>=c.floor` 恒为 false。
+            // 2) 原实现要求 6 个带全部 clear 达标。雷达只覆盖 band3~band5，
+            //    band0~band2 永远拿不到自由证据，于是 && 也恒为 false。
+            //
+            // 只要保留其中任何一个条件，free 就恒为 0，规划器完全依赖
+            // unknown_is_free 把未知格当自由——这正是 R15 在走廊里乱走的
+            // 前提条件之一。用真实点云离线 A/B（原版头文件 vs 本补丁）：
+            //   原版 free=0   / 仅改任一带 free=0   / 本补丁 free=3781
+            // 「仅把 && 改成任一带」是无效修复，不要回退成那种写法。
+            //
+            // 安全语义没有放松：occupied 仍然优先且由 hits 决定；free 仍要求
+            // 连续 clear_frames 帧、落在 free_ttl 内，只是不再要求雷达看不见
+            // 的高度带也给出证据。
+            bool free=false;
             for (int b=0; b<kBands; ++b)
-                free=free && c.clear_count[b]>=c_.clear_frames && now>=c.seen[b] &&
-                     now-c.seen[b]<=c_.free_ttl;
+                free=free || (c.clear_count[b]>=c_.clear_frames && now>=c.seen[b] &&
+                     now-c.seen[b]<=c_.free_ttl);
             if (free) out[i]=0;
         }
         return out;

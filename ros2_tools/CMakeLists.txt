@@ -78,9 +78,24 @@ target_link_libraries(local_obstacle_node ${cpp_typesupport_target})
 ament_target_dependencies(local_obstacle_node
   rclcpp std_msgs nav_msgs sensor_msgs geometry_msgs tf2 tf2_ros tf2_geometry_msgs)
 add_executable(jt16_navigation_preview src/jt16_navigation_preview.cpp)
-target_include_directories(jt16_navigation_preview PRIVATE ../core_2026/src)
+target_include_directories(jt16_navigation_preview PRIVATE ../core_2026/src include $ENV{CONDA_PREFIX}/include)
 target_link_libraries(jt16_navigation_preview ${cpp_typesupport_target})
 ament_target_dependencies(jt16_navigation_preview rclcpp std_msgs nav_msgs geometry_msgs)
+
+# v2.4-R12: pure-function regression test for the R11 map-readiness rejection.
+# No ROS dependency, so it builds and runs standalone with plain g++ too.
+add_executable(map_error_policy_selftest test/map_error_policy_selftest.cpp)
+target_include_directories(map_error_policy_selftest PRIVATE include)
+
+# v2.4-R18: pose-jump fault self-healing decision, also pure and ROS-free.
+add_executable(pose_recovery_policy_selftest test/pose_recovery_policy_selftest.cpp)
+target_include_directories(pose_recovery_policy_selftest PRIVATE include)
+
+# v2.4-R19: cross-process timing test. Catches the race that R18's 19+11
+# single-sided cases all missed: producer latches a jump, executor must wait
+# for the self-heal verdict instead of failing in 100 ms.
+add_executable(r19_cross_process_timing_selftest test/r19_cross_process_timing_selftest.cpp)
+target_include_directories(r19_cross_process_timing_selftest PRIVATE include)
 
 add_executable(local_safety_evidence_selftest test/local_safety_evidence_selftest.cpp)
 target_include_directories(local_safety_evidence_selftest PRIVATE include)

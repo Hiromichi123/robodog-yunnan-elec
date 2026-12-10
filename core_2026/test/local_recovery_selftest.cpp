@@ -65,6 +65,27 @@ int main(){
  LocalRecovery stuck;bool failed=false;
  for(int i=0;i<800;++i){auto d=stuck.update(enclosed,unknown,p,{4,0,0},c,{false,0,0,"blocked"},i*.1);if(d.reverse)check(false,"unobserved rear must never reverse");if(i<=30)check(!d.failed,"search refreshes cannot exhaust recovery in three seconds");if(d.failed){check(i>=600,"ten no-progress rounds require at least sixty seconds");failed=true;break;}}
  check(failed,"enclosed/unobserved recovery stops after bounded attempts");
+ // A transient obstacle must not latch recovery after the normal corridor clears.
+ LocalRecovery rejoin;
+ auto blocked_decision=rejoin.update(obstacle,obstacle,p,{4,0,0},c,normal(obstacle,p,{4,0,0},c),0.);
+ check(blocked_decision.active,"obstacle enters bounded recovery");
+ auto pending=rejoin.update(g,g,p,{4,0,0},c,normal(g,p,{4,0,0},c),.1);
+ check(pending.active&&pending.state=="recovery_rejoining"&&pending.command.safe,"clear corridor follows checked normal command while settling");
+ auto rejoined=rejoin.update(g,g,p,{4,0,0},c,normal(g,p,{4,0,0},c),.7);
+ check(!rejoined.active&&!rejoined.failed&&rejoined.state=="recovery_rejoined","stable corridor exits recovery automatically");
+ check(!rejoin.update(g,g,p,{4,0,0},c,normal(g,p,{4,0,0},c),100.).failed,"old recovery timers cannot fail a rejoined open route");
+ LocalRecovery chatter;
+ chatter.update(obstacle,obstacle,p,{4,0,0},c,normal(obstacle,p,{4,0,0},c),0.);
+ chatter.update(g,g,p,{4,0,0},c,normal(g,p,{4,0,0},c),.1);
+ chatter.update(obstacle,obstacle,p,{4,0,0},c,normal(obstacle,p,{4,0,0},c),.4);
+ chatter.update(g,g,p,{4,0,0},c,normal(g,p,{4,0,0},c),.5);
+ check(chatter.update(g,g,p,{4,0,0},c,normal(g,p,{4,0,0},c),.9).active,"brief clear-map flicker does not satisfy stable rejoin");
+ check(!chatter.update(g,g,p,{4,0,0},c,normal(g,p,{4,0,0},c),1.1).active,"continuous clearance eventually rejoins");
+ auto side=g;rect(side,0,2.5,.65,.75,100);
+ auto soft=c;soft.margin=.35;soft.hard_margin=.05;soft.soft_buffer_enabled=true;
+ auto mandatory=soft;mandatory.soft_buffer_enabled=false;
+ check(!direct_lookahead_clear(side,p,{4,0,0},mandatory)&&direct_lookahead_clear(side,p,{4,0,0},soft),
+       "consumable soft margin does not become a hard detour wall");
  LocalRecovery invalid;auto bad=g;bad.valid=false;check(invalid.update(bad,g,p,{4,0,0},c,{},0).failed,"invalid perception stops recovery");
  std::printf("local_recovery_selftest: %d checks passed\n",checks);
 }

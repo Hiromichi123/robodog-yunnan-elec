@@ -3,6 +3,7 @@
 #include <queue>
 #include <chrono>
 #include <unordered_map>
+#include <stdexcept>
 
 namespace local_nav {
 struct RoutePoint { Pose pose; bool rotate{false}; };
@@ -29,8 +30,9 @@ inline bool certified_reverse(const Grid& raw,const Grid& explored,const Pose& p
 }
 
 inline bool direct_lookahead_clear(const Grid& g,const Pose& p,const Pose& goal,const Config& c) {
-    // Trigger detouring at the preferred boundary, before hard clearance is spent.
-    Config preferred=c;preferred.soft_buffer_enabled=false;
+    // Transit follows the configured hard boundary. With soft buffers enabled,
+    // a consumable preferred margin must not become another mandatory wall.
+    const Config& preferred=c;
     const double distance=std::hypot(goal.x-p.x,goal.y-p.y);
     if(distance<.4) return true;
     const double angle=detail::wrap(std::atan2(goal.y-p.y,goal.x-p.x)-p.yaw);
@@ -121,8 +123,53 @@ struct RecoveryDecision {
     Command command;std::string state;std::string detail;
 };
 
+struct RecoveryConfig {
+    double position_tolerance_m{.10};
+    double yaw_tolerance_rad{8.*3.14159265358979323846/180.};
+    double rejoin_clear_s{.5};
+    // Hard cap for a single recovery episode. Reachable from ROS parameters so
+    // that a slow but genuinely progressing detour is not guillotined by a
+    // literal buried in this header (was 75. before v2.4-R12).
+    double episode_timeout_s{75.};
+    // Oscillation guard. A recovery detour legitimately moves away from the
+    // goal for a while, so raw motion is not evidence of progress. Instead we
+    // require the *gap to the goal* to shrink by at least net_gain_m over
+    // net_window_s. Wiggle-in-place (the R11 signature: >4cm motion every few
+    // seconds, distance to goal flat) never satisfies this and therefore falls
+    // through to the stall-round counter instead of burning the full timeout.
+    //
+    // The comparison is against the BEST gap seen so far in this episode, not
+    // against the previous window's start. A relative window-to-window test is
+    // defeated by any oscillation whose period is near the window: circling at
+    // 0.5rad/s (T=12.57s) makes every other 6s window genuinely closer than
+    // the one before, so half the windows were scored as progress and the ten
+    // round budget needed 121s - never reaching the sixty-second design floor
+    // before episode_timeout_s fired. Monotone best-gap has no such blind spot:
+    // a vehicle that keeps moving but never gets closer fails every window.
+    // A legitimate detour still passes because the gap it achieves after
+    // rejoining is a new best (net_gain_m of hysteresis absorbs the outward leg).
+    double net_window_s{6.};
+    double net_gain_m{.10};
+    // Number of no-net-progress rounds before the episode is failed. Exposed so
+    // that the budget can be tuned without rebuilding the node (was a literal
+    // in diagnostics()).
+    int stall_limit{10};
+    bool valid() const {
+        return std::isfinite(position_tolerance_m)&&position_tolerance_m>=.04&&position_tolerance_m<=.15&&
+            std::isfinite(yaw_tolerance_rad)&&yaw_tolerance_rad>=3.14159265358979323846/180.&&
+            yaw_tolerance_rad<=20.*3.14159265358979323846/180.&&
+            std::isfinite(rejoin_clear_s)&&rejoin_clear_s>=.2&&rejoin_clear_s<=2.&&
+            std::isfinite(episode_timeout_s)&&episode_timeout_s>=30.&&episode_timeout_s<=180.&&
+            std::isfinite(net_window_s)&&net_window_s>=5.&&net_window_s<=90.&&
+            std::isfinite(net_gain_m)&&net_gain_m>=.05&&net_gain_m<=.5&&
+            stall_limit>=3&&stall_limit<=50;
+    }
+};
 class LocalRecovery {
 public:
+    explicit LocalRecovery(RecoveryConfig options = {}) : options_(options) {
+        if(!options_.valid()) throw std::invalid_argument("invalid recovery tolerances");
+    }
     RecoveryDecision update(const Grid& grid,const Grid& raw,const Pose& p,const Pose& goal,
                             const Config& cfg,const Command& normal,double now) {
         RecoveryDecision out;
@@ -131,6 +178,21 @@ public:
         }
         const double dt=have_time_?std::max(0.,now-last_time_):0.;last_time_=now;have_time_=true;
         if(active_) spent_+=dt;
+        if(active_ && !reversing_ && normal.safe && direct_lookahead_clear(grid,p,goal,cfg)) {
+            if(!rejoin_pending_) {rejoin_pending_=true;rejoin_at_=now;}
+            // Every pending command is already stopping-safe on this fresh map.
+            // Follow it while confirming clearance instead of turning away again.
+            if(now-rejoin_at_>=options_.rejoin_clear_s) {
+                active_=false;path_.clear();rejoin_pending_=false;
+                spent_=0.;episode_attempts_=0;total_plans_=0;reverse_count_=0;
+                next_probe_=now;progress_pose_=p;progress_at_=now;
+                net_start_=p;net_at_=now;net_stalls_=0;net_moved_=false;
+                best_gap_=std::hypot(p.x-goal.x,p.y-goal.y);
+                out.state="recovery_rejoined";out.detail="normal corridor stable and stopping-safe";return out;
+            }
+            out.active=true;out.command=normal;out.state="recovery_rejoining";out.detail=diagnostics();return out;
+        }
+        rejoin_pending_=false;
         if(spent_>90.)return fail("recovery_time_budget_exhausted");
         if(reversing_) {
             if(std::hypot(p.x-reverse_start_.x,p.y-reverse_start_.y)>=.25||now-reverse_at_>=3.5) {
@@ -147,23 +209,52 @@ public:
             if(normal.safe&&direct_lookahead_clear(grid,p,goal,cfg))return out;
             active_=true;episode_at_=now;episode_attempts_=0;next_plan_=now;
             progress_pose_=p;progress_at_=now;
+            net_start_=p;net_at_=now;net_moved_=false;
+            // Seed the monotone reference at episode entry: the gap we started
+            // from is the bar every later window has to beat by net_gain_m.
+            best_gap_=std::hypot(p.x-goal.x,p.y-goal.y);
         }
-        if(now-episode_at_>75.)return fail("recovery_episode_timeout");
+        if(now-episode_at_>options_.episode_timeout_s)return fail("recovery_episode_timeout");
         if(std::hypot(p.x-progress_pose_.x,p.y-progress_pose_.y)>.04||
-           std::abs(detail::wrap(p.yaw-progress_pose_.yaw))>.08) {progress_pose_=p;progress_at_=now;}
+           std::abs(detail::wrap(p.yaw-progress_pose_.yaw))>.08) {progress_pose_=p;progress_at_=now;net_moved_=true;}
         if(now-progress_at_>6.) {
             // One failed recovery round is six seconds without measured motion,
             // not one inexpensive map/search refresh.
             ++episode_attempts_;path_.clear();next_plan_=now;progress_at_=now;
         }
+        // Oscillation guard (v2.4-R12). Motion-only progress tracking cannot see
+        // a vehicle that keeps moving but never gets closer; that case used to
+        // run until episode_timeout_s fired. Judge on the gap to the goal.
+        if(now-net_at_>options_.net_window_s) {
+            const double gap=std::hypot(p.x-goal.x,p.y-goal.y);
+            // Read the motion flag BEFORE clearing it for the next window.
+            // A vehicle that is not moving at all is already handled by the
+            // six-second stall counter; counting it here too would accelerate
+            // that budget and break its documented sixty-second floor.
+            const bool moved=net_moved_;
+            net_start_=p;net_at_=now;net_moved_=false;
+            // Monotone best-gap test. A window is progress only if it beats the
+            // best distance-to-goal this episode has ever seen, by net_gain_m.
+            // Anything else - including "moved a lot but ended up no closer
+            // than the best so far" - is a stall round. This is what makes a
+            // circling or back-and-forth vehicle fail on every window instead
+            // of every other one, so stall_limit rounds really are reached
+            // before episode_timeout_s.
+            if(moved && gap<best_gap_-options_.net_gain_m) {
+                best_gap_=gap;                       // genuine progress
+            } else if(moved) {
+                ++episode_attempts_;path_.clear();next_plan_=now;
+                last_search_="no_net_progress";net_stalls_++;
+            }
+        }
         if(path_.empty()) {
             if(now<next_plan_)return stop("recovery_waiting_replan");
-            if(episode_attempts_>=10)return fail("recovery_stall_rounds_exhausted");
+            if(episode_attempts_>=options_.stall_limit)return fail("recovery_stall_rounds_exhausted");
             if(total_plans_>=120)return fail("recovery_plan_budget_exhausted");
             ++total_plans_;next_plan_=now+1.;
             auto route=search_local_route(grid,p,goal,cfg);
             last_search_=route.reason;last_expanded_=route.expanded;rear_checked_=false;
-            if(route.found) {path_=std::move(route.points);step_=0;}
+            if(route.found) {path_=std::move(route.points);step_=0;route_start_=p;}
             else if((rear_checked_=true) && (rear_certified_=certified_reverse(raw,grid,p,std::min(.08,cfg.max_vx),cfg)) && reverse_count_<2) {
                 ++reverse_count_;reversing_=true;reverse_start_=p;reverse_at_=now;
                 return stop("recovery_reverse_start");
@@ -173,7 +264,13 @@ public:
             const auto& point=path_[step_];
             const double distance=std::hypot(point.pose.x-p.x,point.pose.y-p.y);
             const double error=detail::wrap(point.pose.yaw-p.yaw);
-            if((point.rotate&&std::abs(error)<.025)||(!point.rotate&&distance<.04))++step_;
+            const auto& previous=step_?path_[step_-1].pose:route_start_;
+            // Never let a tolerance skip an entire fine escape primitive.
+            const double position_tolerance=std::min(options_.position_tolerance_m,
+                .3*std::hypot(point.pose.x-previous.x,point.pose.y-previous.y));
+            const double yaw_tolerance=std::min(options_.yaw_tolerance_rad,
+                .3*std::abs(detail::wrap(point.pose.yaw-previous.yaw)));
+            if((point.rotate&&std::abs(error)<=yaw_tolerance)||(!point.rotate&&distance<=position_tolerance))++step_;
             else break;
         }
         if(step_==path_.size()) {active_=false;path_.clear();next_probe_=now+.2;return stop("recovery_route_complete");}
@@ -196,12 +293,17 @@ public:
     bool active()const{return active_;}
     int plan_count()const{return total_plans_;}
     std::string diagnostics()const {
-        return "plans="+std::to_string(total_plans_)+" stall_rounds="+std::to_string(episode_attempts_)+" stall_limit=10"+
+        return "plans="+std::to_string(total_plans_)+" stall_rounds="+std::to_string(episode_attempts_)+" stall_limit="+std::to_string(options_.stall_limit)+
             " last_search="+last_search_+" expanded="+std::to_string(last_expanded_)+
             " rear_checked="+std::to_string(rear_checked_)+" rear_certified="+std::to_string(rear_certified_)+
-            " reverse_count="+std::to_string(reverse_count_)+" recovery_seconds="+std::to_string(spent_);
+            " reverse_count="+std::to_string(reverse_count_)+" recovery_seconds="+std::to_string(spent_)+
+            " route_index="+std::to_string(step_)+" route_points="+std::to_string(path_.size())+
+            " episode_timeout="+std::to_string(options_.episode_timeout_s)+
+            " net_stalls="+std::to_string(net_stalls_);
     }
 private:
+    RecoveryConfig options_;
+    bool rejoin_pending_{false};double rejoin_at_{0};
     RecoveryDecision stop(const char* why)const {
         RecoveryDecision out;out.active=true;out.command={true,0,0,why};out.state=why;out.detail=diagnostics();return out;
     }
@@ -213,7 +315,12 @@ private:
     bool active_{false},reversing_{false},have_time_{false};
     double last_time_{0},spent_{0},episode_at_{0},next_plan_{0},next_probe_{0},progress_at_{0},reverse_at_{0};
     int episode_attempts_{0},total_plans_{0},reverse_count_{0};
-    Pose progress_pose_,reverse_start_;std::vector<RoutePoint> path_;std::size_t step_{0};
+    Pose progress_pose_,reverse_start_,route_start_;
+    Pose net_start_;double net_at_{0};int net_stalls_{0};bool net_moved_{false};
+    // Best (smallest) distance to goal achieved in this episode; the bar every
+    // net_window_s must beat to count as progress instead of a stall round.
+    double best_gap_{0};
+    std::vector<RoutePoint> path_;std::size_t step_{0};
 };
 }
 

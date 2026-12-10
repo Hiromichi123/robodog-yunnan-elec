@@ -64,7 +64,39 @@ public:
         // 不是只给发布的 yaw 加 180 —— 那样位置和朝向会各说各话。
         this->declare_parameter<double>("mount_yaw", M_PI);
         this->declare_parameter<bool>("normalize_start_pose", true);
+        // ── 方案1 v6：延迟锁原点（等 EKF 收敛；窗口均值 + 连续安静窗 + 米级跳变门）──
+        this->declare_parameter<double>("origin_stable_s", 3.0);
+        this->declare_parameter<double>("origin_pos_tol", 0.05);
+        this->declare_parameter<double>("origin_yaw_tol_deg", 2.0);
+        this->declare_parameter<double>("origin_jump_gate", 0.5);
+        this->declare_parameter<double>("origin_yaw_jump_deg", 10.0);
+        this->declare_parameter<int>("origin_need_quiet", 2);
+        this->declare_parameter<double>("origin_max_wait_s", 20.0);
+
         normalize_start_ = this->get_parameter("normalize_start_pose").as_bool();
+        origin_stable_s_   = this->get_parameter("origin_stable_s").as_double();
+        origin_pos_tol_    = this->get_parameter("origin_pos_tol").as_double();
+        origin_yaw_tol_    = this->get_parameter("origin_yaw_tol_deg").as_double()
+                             * std::acos(-1.0) / 180.0;
+        origin_jump_gate_  = this->get_parameter("origin_jump_gate").as_double();
+        origin_yaw_jump_tol_ = this->get_parameter("origin_yaw_jump_deg").as_double()
+                             * std::acos(-1.0) / 180.0;
+        origin_need_quiet_ = this->get_parameter("origin_need_quiet").as_int();
+        origin_max_wait_s_ = this->get_parameter("origin_max_wait_s").as_double();
+        if (!std::isfinite(origin_stable_s_) || origin_stable_s_ < 0.5 ||
+            origin_stable_s_ > 30.0) origin_stable_s_ = 3.0;
+        if (!std::isfinite(origin_jump_gate_) || origin_jump_gate_ < 0.05 ||
+            origin_jump_gate_ > 5.0) origin_jump_gate_ = 0.5;
+        if (!std::isfinite(origin_yaw_jump_tol_) || origin_yaw_jump_tol_ < 0.01 ||
+            origin_yaw_jump_tol_ > 1.0) origin_yaw_jump_tol_ = 10.0 * std::acos(-1.0) / 180.0;
+        if (origin_need_quiet_ < 1 || origin_need_quiet_ > 10) origin_need_quiet_ = 2;
+        if (!std::isfinite(origin_pos_tol_) || origin_pos_tol_ < 0.005 ||
+            origin_pos_tol_ > 1.0) origin_pos_tol_ = 0.05;
+        if (!std::isfinite(origin_yaw_tol_) || origin_yaw_tol_ < 0.001 ||
+            origin_yaw_tol_ > 1.0) origin_yaw_tol_ = 2.0 * std::acos(-1.0) / 180.0;
+        if (!std::isfinite(origin_max_wait_s_) || origin_max_wait_s_ < 1.0 ||
+            origin_max_wait_s_ > 600.0) origin_max_wait_s_ = 20.0;
+
         // 获取参数值
         using_gazebo_ = this->get_parameter("use_simulation").as_bool();
         std::string sim_topic = this->get_parameter("simulation_odom_topic").as_string();
@@ -111,8 +143,18 @@ public:
             [this](const std_msgs::msg::Empty::SharedPtr) {
                 normalize_start_ = true;
                 origin_ready_ = false;
+                origin_waiting_ = false;
+                origin_prev_mean_valid_ = false;   // 修订：清 0 时一并复位窗口参照
+                origin_win_n_ = 0;
+                origin_sum_x_ = origin_sum_y_ = origin_sum_yaw_ = 0.0;
+                origin_quiet_wins_ = 0;
+                // ★ 清 0 是**显式人工指令**（map_invalid 自愈依赖它），必须
+                //   立刻生效：不能走「等 EKF 收敛 9s + 冻结发布」那条路，
+                //   否则清 0 变成「清完 9 秒内车不能动、还看不到位姿」。
+                //   此时栈已跑很久、EKF 早已收敛且车静止，直接锁是安全的。
+                origin_force_immediate_ = true;
                 RCLCPP_WARN(this->get_logger(),
-                    "收到清 0 请求: 下一帧位姿将设为新的导航原点");
+                    "收到清 0 请求: 下一帧位姿将立即设为新的导航原点");
             });
     }
 
@@ -163,13 +205,154 @@ public:
         world.x=x; world.y=y; world.z=z;
         world.roll=roll; world.pitch=pitch; world.yaw=yaw;
         world_pub_->publish(world);
-        if (!origin_ready_) {
-            x0_=normalize_start_ ? x : 0; y0_=normalize_start_ ? y : 0;
-            z0_=normalize_start_ ? z : 0; yaw0_=normalize_start_ ? yaw : 0;
-            origin_ready_=true;
+        // ── 方案1 v6：延迟锁原点 ──────────────────────────────────────
+        // P0 修复（2026-12-10）：等待期间**不得直接 return 掉发布**。原实现
+        // 未锁原点就整函数 return，导致 /lidar_data 停发、下游报 pose_stale，
+        // 把「等收敛」变成新故障。
+        // 但也不能原样转发原始位姿：EKF 收敛跳 14.7m 时下游会先见 +14.7m、
+        // 锁定后再 −14.7m，两次人为跳变会污染 local_obstacle 的栅格。
+        // 采用**冻结发布**：等待期把位姿固定在临时原点（≈0）持续以正常频率
+        // 发布（下游不 stale），锁定后真实位姿相对新原点同样≈0 → 全程连续。
+        // 真实位姿照旧写日志，ops 仍能看到 SLAM 的实际行为。
+        // ── 清 0（reset_origin）：显式人工指令，跳过等待直接锁 ────────────
+        // 放在等待块之前，锁完自然落入下面的正常归一化发布路径。
+        if (!origin_ready_ && origin_force_immediate_) {
+            origin_force_immediate_ = false;
+            x0_   = normalize_start_ ? x   : 0;
+            y0_   = normalize_start_ ? y   : 0;
+            z0_   = normalize_start_ ? z   : 0;
+            yaw0_ = normalize_start_ ? yaw : 0;
+            origin_ready_ = true; origin_waiting_ = false;
             publishOrigin();
-            RCLCPP_INFO(this->get_logger(), "导航原点: (%.3f, %.3f, %.3f), yaw=%.2f deg",
-                        x0_, y0_, z0_, yaw0_*180/M_PI);
+            RCLCPP_WARN(this->get_logger(),
+                "清 0：导航原点立即设为 (%.3f, %.3f) yaw=%.2f deg",
+                x0_, y0_, yaw0_*180/M_PI);
+        }
+        if (!origin_ready_) {
+            const double now_s = this->now().seconds();
+            auto wrap = [](double a) {
+                a = std::fmod(a + M_PI, 2.0 * M_PI);
+                if (a < 0) a += 2.0 * M_PI;
+                return a - M_PI;
+            };
+            if (!origin_waiting_) {
+                origin_waiting_         = true;
+                origin_wait_start_      = now_s;
+                origin_stable_since_    = now_s;
+                origin_win_start_       = now_s;
+                origin_sum_x_ = origin_sum_y_ = origin_sum_yaw_ = 0.0;
+                origin_win_n_           = 0;
+                origin_prev_mean_valid_ = false;
+                origin_quiet_wins_      = 0;
+                // ★ 临时原点：等待期先用第一帧当原点，让 /lidar_data 从第一帧
+                //   起就是「相对原点」的连续坐标（而不是原始 SLAM 绝对值）。
+                //   锁定成功后再把原点微调到稳定窗口均值 —— 两者只差噪声量级
+                //   （实测量级 10cm 内），不会给下游制造米级跳变。
+                x0_   = normalize_start_ ? x    : 0;
+                y0_   = normalize_start_ ? y    : 0;
+                z0_   = normalize_start_ ? z    : 0;
+                yaw0_ = normalize_start_ ? yaw  : 0;
+                RCLCPP_WARN(this->get_logger(),
+                    "等待 EKF 收敛后锁定导航原点（%.1fs 窗口均值，需连续 %d 个安静窗口"
+                    "（位移漂移 <%.0fmm、yaw <%.0f° 视为安静），最长等 %.1fs）",
+                    origin_stable_s_, origin_need_quiet_,
+                    origin_jump_gate_*1000.0,
+                    origin_yaw_jump_tol_*180.0/M_PI, origin_max_wait_s_);
+            } else {
+                // 判据 v6（2026-12-10 定型，依据实测数据选定）：
+                //   1) 用「窗口均值」而非逐帧比 —— 静止时单帧 x 极差 117mm 会
+                //      让逐帧计时器每帧重置，3s 窗口永远不成立（达标率 1%）；
+                //      相邻 3s 窗口均值差最大仅 37mm，区分度好。
+                //   2) 「安静」= 相邻窗口均值差 <= origin_jump_gate_(0.5m)。
+                //      0.5m 远大于 117mm 噪声、远小于 14.7m 灾难，中间余量足。
+                //      慢漂移（10~50mm/s）也落在安静区内 —— 启动瞬间车静止，
+                //      慢漂不是真实场景，不必为它牺牲锁定速度。
+                //   3) 必须**连续** origin_need_quiet_(2) 个窗口安静才锁。
+                //      只数 1 个窗口会在「跳变发生在窗口边界之后」时提前锁定
+                //      （实测 win2/need2 在 14.7m@7.5s、@9.0s 两个场景下都锁在
+                //      跳变之前，误差 14.7m）；连续 2 个窗口在全部跳变时序下都
+                //      锁在跳变之后（6/6 通过）。
+                origin_sum_x_   += x;
+                origin_sum_y_   += y;
+                origin_sum_yaw_ += yaw;
+                ++origin_win_n_;
+                if ((now_s - origin_win_start_) >= origin_stable_s_ && origin_win_n_ >= 5) {
+                    const double n = static_cast<double>(origin_win_n_);
+                    const double mx   = origin_sum_x_ / n;
+                    const double my   = origin_sum_y_ / n;
+                    const double myaw = origin_sum_yaw_ / n;
+                    if (!origin_prev_mean_valid_) {
+                        origin_quiet_wins_ = 0;   // 第一个窗口没有参照物
+                    } else {
+                        const double dpos = std::hypot(mx - origin_prev_mean_x_,
+                                                       my - origin_prev_mean_y_);
+                        const double dyaw = std::fabs(wrap(myaw - origin_prev_mean_yaw_));
+                        const bool quiet = (dpos <= origin_jump_gate_ &&
+                                            dyaw <= origin_yaw_jump_tol_);
+                        if (quiet) {
+                            ++origin_quiet_wins_;
+                        } else {
+                            origin_quiet_wins_ = 0;   // 检出跳变 → 安静链清零
+                        }
+                        RCLCPP_INFO(this->get_logger(),
+                            "原点窗口: 均值漂移 %.1fmm/%.2f° -> %s（安静窗 %d/%d）",
+                            dpos*1000.0, dyaw*180.0/M_PI,
+                            quiet ? "安静" : "检出跳变，重新累计",
+                            origin_quiet_wins_, origin_need_quiet_);
+                    }
+                    origin_prev_mean_x_   = mx;
+                    origin_prev_mean_y_   = my;
+                    origin_prev_mean_yaw_ = myaw;
+                    origin_prev_mean_valid_ = true;
+                    origin_sum_x_ = origin_sum_y_ = origin_sum_yaw_ = 0.0;
+                    origin_win_n_ = 0;
+                    origin_win_start_ = now_s;
+                }
+            }
+            const bool stable_ok = (origin_quiet_wins_ >= origin_need_quiet_);
+            const bool timeout   = (now_s - origin_wait_start_) >= origin_max_wait_s_;
+            if (stable_ok || timeout) {
+                // 锁定时用最近窗口的**均值**，不用单帧（单帧含 117mm 抖动）
+                const double lx   = origin_prev_mean_valid_ ? origin_prev_mean_x_   : x;
+                const double ly   = origin_prev_mean_valid_ ? origin_prev_mean_y_   : y;
+                const double lyaw = origin_prev_mean_valid_ ? origin_prev_mean_yaw_ : yaw;
+                x0_   = normalize_start_ ? lx : 0;
+                y0_   = normalize_start_ ? ly : 0;
+                z0_   = normalize_start_ ? z  : 0;
+                yaw0_ = normalize_start_ ? lyaw : 0;
+                origin_ready_ = true; origin_waiting_ = false;
+                publishOrigin();
+                if (timeout && !stable_ok)
+                    RCLCPP_WARN(this->get_logger(),
+                        "等待 EKF 收敛超时(%.1fs)，强制锁定；此原点可能不准"
+                        "（安静窗仅 %d/%d）", origin_max_wait_s_,
+                        origin_quiet_wins_, origin_need_quiet_);
+                RCLCPP_INFO(this->get_logger(),
+                    "导航原点: (%.3f, %.3f, %.3f), yaw=%.2f deg（等待 %.1fs，%s）",
+                    x0_, y0_, z0_, yaw0_*180/M_PI, now_s-origin_wait_start_,
+                    stable_ok ? "已收敛" : "超时兜底");
+            } else {
+                // 未锁定：**冻结发布**在临时原点（≈0），频率与真实一致，
+                // 下游不 stale、也看不到 EKF 的米级跳变。
+                auto wrap_pi_wait = [](double a) {
+                    a = std::fmod(a + M_PI, 2.0 * M_PI);
+                    if (a < 0) a += 2.0 * M_PI;
+                    return a - M_PI;
+                };
+                lidar_pose.x = 0.0; lidar_pose.y = 0.0; lidar_pose.z = 0.0;
+                tf2::Quaternion rot_w;
+                rot_w.setRPY(0, 0, -yaw0_);
+                double r_w, p_w, y_w;
+                tf2::Matrix3x3(rot_w * q).getRPY(r_w, p_w, y_w);
+                lidar_pose.roll  = wrap_pi_wait(r_w);
+                lidar_pose.pitch = wrap_pi_wait(p_w);
+                lidar_pose.yaw   = wrap_pi_wait(y_w);
+                lidar_pub->publish(lidar_pose);
+                RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                    "等待收敛中：发布冻结位姿(0,0)，SLAM 实际位姿 (%.2f, %.2f) yaw=%.1f°",
+                    x, y, yaw*180.0/M_PI);
+                return;   // 只跳过「锁定后段」，world/冻结位姿已发布
+            }
         }
         const auto nav = world_to_navigation(x, y, z, x0_, y0_, z0_, yaw0_);
         x = nav[0]; y = nav[1]; z = nav[2];
@@ -224,6 +407,22 @@ private:
     }
     std::string session_id_;
     bool normalize_start_=true, origin_ready_=false;
+    double origin_stable_s_{3.0}, origin_pos_tol_{0.05},
+           origin_yaw_tol_{2.0*M_PI/180.0}, origin_max_wait_s_{20.0};
+    // 方案1 v6：米级跳变门（安静窗判据）+ 连续安静窗计数
+    double origin_jump_gate_{0.5};
+    double origin_yaw_jump_tol_{10.0*M_PI/180.0};
+    int    origin_need_quiet_{2};
+    int    origin_quiet_wins_{0};
+    bool   origin_force_immediate_{false};   // reset_origin 清 0 时跳过等待
+    bool   origin_waiting_{false};
+    double origin_wait_start_{0.0}, origin_stable_since_{0.0};
+    // 方案1 修订：窗口均值累加器（替代逐帧参考点）
+    double origin_win_start_{0.0};
+    double origin_sum_x_{0.0}, origin_sum_y_{0.0}, origin_sum_yaw_{0.0};
+    int    origin_win_n_{0};
+    double origin_prev_mean_x_{0.0}, origin_prev_mean_y_{0.0}, origin_prev_mean_yaw_{0.0};
+    bool   origin_prev_mean_valid_{false};
     double x0_=0, y0_=0, z0_=0, yaw0_=0;
     rclcpp::Publisher<ros2_tools::msg::LidarPose>::SharedPtr world_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr origin_pub_;
